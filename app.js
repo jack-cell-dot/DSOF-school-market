@@ -1,18 +1,27 @@
 /* =========================================================
    app.js — marketplace logic.
    Site settings and database keys live in config.js
+   Log in uses Supabase Auth (Google and Facebook).
    ========================================================= */
 
 /* Cloud mode = shared Supabase database. Local mode = this browser only. */
 const CLOUD = Boolean(CONFIG.supabaseUrl && CONFIG.supabaseAnonKey && window.supabase);
-const sb = CLOUD ? window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseAnonKey) : null;
+const sb = CLOUD
+  ? window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseAnonKey, {
+      auth: { flowType: "pkce", detectSessionInUrl: true, persistSession: true, autoRefreshToken: true }
+    })
+  : null;
+
+// Which log in buttons to show. Override in config.js with authProviders: ["google"]
+const PROVIDERS = CONFIG.authProviders || ["google", "facebook"];
+const PROVIDER_LABELS = { google: "Google (Gmail)", facebook: "Facebook" };
 
 const KEYS = {
   listings: "sm_local_listings",   // local mode only
   orders: "sm_local_orders",       // local mode only
-  mine: "sm_mine2",                // [{id, token}] items posted from this device
   cart: "sm_cart2",
-  profile: "sm_profile"
+  profile: "sm_profile",
+  returnTo: "sm_return"            // page to come back to after logging in
 };
 const MAX_SIDE = 900;              // photos are shrunk to this many pixels
 
@@ -26,9 +35,6 @@ function load(key, fallback) {
 function save(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); }
   catch { alert("Browser storage is full. Try fewer or smaller photos."); }
-}
-function randomHex(bytes) {
-  return [...crypto.getRandomValues(new Uint8Array(bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
 }
 function uuid() {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -67,6 +73,42 @@ function blobToDataURL(blob) {
 }
 
 /* =========================================================
+   STATE
+   ========================================================= */
+let user = CLOUD ? null : { id: "local", user_metadata: {} };   // local mode: always "logged in"
+let listings = [];
+let requests = [];
+let cart = load(KEYS.cart, []);      // [id]
+let profile = load(KEYS.profile, { name: "", grade: "", contact: "" });
+let formPhotos = [];                 // photos in the sell form: {url, blob?, isNew?}
+let loaded = false;
+let loadError = "";
+let activePage = "browse";
+let loginReason = "";
+
+const isMine = (id) => {
+  const p = listings.find(x => x.id === id);
+  return Boolean(user && p && p.ownerId === user.id);
+};
+function userName(u) {
+  const m = (u && u.user_metadata) || {};
+  return m.full_name || m.name || "";
+}
+function displayName() { return userName(user) || (user && user.email) || "My account"; }
+
+function setReturn(hash) {
+  if (!hash || hash === "#login") return;
+  try { localStorage.setItem(KEYS.returnTo, hash); } catch {}
+}
+function takeReturn() {
+  try {
+    const v = localStorage.getItem(KEYS.returnTo);
+    localStorage.removeItem(KEYS.returnTo);
+    return v;
+  } catch { return null; }
+}
+
+/* =========================================================
    DATA LAYER — two interchangeable back ends with the same methods
    ========================================================= */
 const COLS = {
@@ -80,7 +122,7 @@ function toRow(patch) {
 }
 function fromRow(r) {
   return {
-    id: r.id, sellerName: r.seller_name, grade: r.grade, contact: r.contact, item: r.item,
+    id: r.id, ownerId: r.owner_id, sellerName: r.seller_name, grade: r.grade, contact: r.contact, item: r.item,
     category: r.category, price: Number(r.price), condition: r.condition, description: r.description,
     images: r.images || [], status: r.status, createdAt: new Date(r.created_at).getTime()
   };
@@ -90,24 +132,28 @@ function fromRow(r) {
 const cloudDB = {
   async list() {
     const { data, error } = await sb.from("listings")
-      .select("id,seller_name,grade,contact,item,category,price,condition,description,images,status,created_at")
+      .select("id,owner_id,seller_name,grade,contact,item,category,price,condition,description,images,status,created_at")
       .order("created_at", { ascending: false });
     if (error) throw error;
     return data.map(fromRow);
   },
-  async create(p, token) {
-    const { error } = await sb.from("listings").insert({ id: p.id, ...toRow(p), edit_token: token });
+  async create(p) {
+    const { error } = await sb.from("listings").insert({ id: p.id, ...toRow(p), owner_id: user.id });
     if (error) throw error;
   },
-  async update(id, token, patch) {
-    const { data, error } = await sb.rpc("update_listing", { p_id: id, p_token: token, p_data: toRow(patch) });
+  async update(id, patch) {
+    const { data, error } = await sb.from("listings").update(toRow(patch)).eq("id", id).select("id");
     if (error) throw error;
-    return data;
+    return data.length > 0;
   },
-  async remove(id, token) {
-    const { data, error } = await sb.rpc("delete_listing", { p_id: id, p_token: token });
+  async updateMine(patch) {
+    const { error } = await sb.from("listings").update(toRow(patch)).eq("owner_id", user.id);
     if (error) throw error;
-    return data;
+  },
+  async remove(id) {
+    const { data, error } = await sb.from("listings").delete().eq("id", id).select("id");
+    if (error) throw error;
+    return data.length > 0;
   },
   async placeOrder(o) {
     const { data, error } = await sb.rpc("place_order", {
@@ -117,8 +163,8 @@ const cloudDB = {
     if (error) throw error;
     return data;
   },
-  async requests(pairs) {
-    const { data, error } = await sb.rpc("get_requests", { p_pairs: pairs });
+  async requests() {
+    const { data, error } = await sb.rpc("get_requests");
     if (error) throw error;
     return data.map(r => ({
       id: r.id, buyerName: r.buyer_name, buyerType: r.buyer_type, buyerGrade: r.buyer_grade,
@@ -126,7 +172,7 @@ const cloudDB = {
     }));
   },
   async uploadPhoto(blob) {
-    const path = `${uuid()}.jpg`;
+    const path = `${user.id}/${uuid()}.jpg`;
     const { error } = await sb.storage.from("item-photos").upload(path, blob, { contentType: "image/jpeg" });
     if (error) throw error;
     return sb.storage.from("item-photos").getPublicUrl(path).data.publicUrl;
@@ -139,42 +185,47 @@ const localDB = {
     let rows = load(KEYS.listings, null);
     if (!rows) {
       rows = [
-        { id: uuid(), sellerName: "Maria Santos", grade: "Grade 10", contact: "maria@example.com",
+        { id: uuid(), ownerId: "sample", sellerName: "Maria Santos", grade: "Grade 10", contact: "maria@example.com",
           item: "Handmade bracelets", category: "Handmade & Crafts", price: 50, condition: "Handmade",
           description: "Beaded bracelets in different colors. Made by Maria (Grade 10). Pickup at the school canteen.",
-          images: [], status: "available", createdAt: Date.now() - 2000, editToken: "sample" },
-        { id: uuid(), sellerName: "Grade 8 Class", grade: "Grade 8", contact: "Ask at Room 204",
+          images: [], status: "available", createdAt: Date.now() - 2000 },
+        { id: uuid(), ownerId: "sample", sellerName: "Grade 8 Class", grade: "Grade 8", contact: "Ask at Room 204",
           item: "Homemade banana bread", category: "Food & Snacks", price: 35, condition: "New",
           description: "Freshly baked banana bread slices sold by Grade 8 students for the class fundraiser.",
-          images: [], status: "available", createdAt: Date.now() - 1000, editToken: "sample" }
+          images: [], status: "available", createdAt: Date.now() - 1000 }
       ];
       save(KEYS.listings, rows);
     }
     return rows;
   },
-  async list() { return this._rows().map(({ editToken, ...p }) => p).sort((a, b) => b.createdAt - a.createdAt); },
-  async create(p, token) {
+  async list() { return this._rows().slice().sort((a, b) => b.createdAt - a.createdAt); },
+  async create(p) {
     const rows = this._rows();
-    rows.push({ ...p, status: "available", createdAt: Date.now(), editToken: token });
+    rows.push({ ...p, status: "available", createdAt: Date.now(), ownerId: user.id });
     save(KEYS.listings, rows);
   },
-  async update(id, token, patch) {
+  async update(id, patch) {
     const rows = this._rows();
-    const r = rows.find(x => x.id === id && x.editToken === token);
+    const r = rows.find(x => x.id === id && x.ownerId === user.id);
     if (!r) return false;
     Object.assign(r, patch);
     save(KEYS.listings, rows);
     return true;
   },
-  async remove(id, token) {
+  async updateMine(patch) {
     const rows = this._rows();
-    const next = rows.filter(x => !(x.id === id && x.editToken === token));
+    rows.filter(x => x.ownerId === user.id).forEach(r => Object.assign(r, patch));
+    save(KEYS.listings, rows);
+  },
+  async remove(id) {
+    const rows = this._rows();
+    const next = rows.filter(x => !(x.id === id && x.ownerId === user.id));
     save(KEYS.listings, next);
     return next.length !== rows.length;
   },
   async placeOrder(o) {
     const rows = this._rows();
-    const items = rows.filter(r => o.itemIds.includes(r.id) && r.status === "available");
+    const items = rows.filter(r => o.itemIds.includes(r.id) && r.status === "available" && r.ownerId !== user.id);
     if (!items.length) return false;
     const orders = load(KEYS.orders, []);
     orders.push({
@@ -187,31 +238,15 @@ const localDB = {
     save(KEYS.listings, rows);
     return true;
   },
-  async requests(pairs) {
+  async requests() {
     const rows = this._rows();
-    const owned = new Set(pairs.filter(p => rows.some(r => r.id === p.id && r.editToken === p.token)).map(p => p.id));
+    const owned = new Set(rows.filter(r => r.ownerId === user.id).map(r => r.id));
     return load(KEYS.orders, []).filter(o => o.items.some(i => owned.has(i.id))).sort((a, b) => b.createdAt - a.createdAt);
   },
   async uploadPhoto(blob) { return blobToDataURL(blob); }
 };
 
 const db = CLOUD ? cloudDB : localDB;
-
-/* =========================================================
-   STATE
-   ========================================================= */
-let listings = [];
-let requests = [];
-let mine = load(KEYS.mine, []);      // [{id, token}]
-let cart = load(KEYS.cart, []);      // [id]
-let profile = load(KEYS.profile, { name: "", grade: "", contact: "" });
-let formPhotos = [];                 // photos in the sell form: {url, blob?, isNew?}
-let loaded = false;
-let loadError = "";
-let activePage = "browse";
-
-const isMine = (id) => mine.some(m => m.id === id);
-const tokenOf = (id) => (mine.find(m => m.id === id) || {}).token;
 
 async function refreshListings() {
   try { listings = await db.list(); loadError = ""; loaded = true; }
@@ -222,9 +257,75 @@ async function refreshListings() {
 }
 
 /* =========================================================
+   LOG IN (Supabase Auth)
+   ========================================================= */
+async function initAuth() {
+  if (!CLOUD) return;
+  try {
+    const { data } = await sb.auth.getSession();
+    user = data.session ? data.session.user : null;
+  } catch (err) { console.error(err); }
+
+  sb.auth.onAuthStateChange((event, session) => {
+    const next = session ? session.user : null;
+    const changed = (next ? next.id : null) !== (user ? user.id : null);
+    user = next;
+    if (!changed) return;
+    // Don't call Supabase from inside this callback; do it on the next tick.
+    setTimeout(() => { renderAuth(); route(); }, 0);
+  });
+}
+
+function renderAuth() {
+  const box = $("authBox");
+  if (!CLOUD) { box.innerHTML = ""; return; }
+  box.innerHTML = user
+    ? `<span class="auth-name">${esc(displayName())}</span>
+       <button class="btn btn-small btn-ghost" data-action="logout">Log out</button>`
+    : `<button class="btn btn-small" data-action="gologin">Log in</button>`;
+}
+
+function renderLogin() {
+  if (user) {
+    $("loginMsg").textContent = "";
+    $("loginButtons").innerHTML = `
+      <p>You are logged in as <strong>${esc(displayName())}</strong>.</p>
+      <a class="btn" href="#sell">Sell an item</a>
+      <button class="btn btn-ghost" data-action="logout">Log out</button>`;
+    return;
+  }
+  $("loginMsg").textContent = loginReason ||
+    "Log in with your Google (Gmail) or Facebook account to sell items and send buy requests.";
+  loginReason = "";
+  $("loginButtons").innerHTML = PROVIDERS.map(p =>
+    `<button class="btn btn-${esc(p)}" data-action="login" data-provider="${esc(p)}">Continue with ${esc(PROVIDER_LABELS[p] || p)}</button>`
+  ).join("");
+}
+
+async function startLogin(provider) {
+  if (location.protocol === "file:") {
+    alert("Log in only works on your published website link (the github.io address), not on a file opened from your computer.");
+    return;
+  }
+  const { error } = await sb.auth.signInWithOAuth({
+    provider,
+    options: { redirectTo: location.origin + location.pathname }
+  });
+  if (error) alert("Could not start log in: " + error.message);
+}
+
+async function logout() {
+  try { await sb.auth.signOut(); } catch (err) { console.error(err); }
+  // Forget personal details on this device so the next person starts fresh
+  profile = { name: "", grade: "", contact: "" };
+  save(KEYS.profile, profile);
+  location.hash = "#browse";
+}
+
+/* =========================================================
    SETUP
    ========================================================= */
-function setup() {
+async function setup() {
   document.title = CONFIG.siteName;
   $("brandName").textContent = CONFIG.siteName;
   $("heroTitle").textContent = CONFIG.heroTitle;
@@ -254,6 +355,15 @@ function setup() {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
   document.body.addEventListener("click", handleClicks);
 
+  await initAuth();
+  renderAuth();
+
+  // Coming back from Google / Facebook: return to the page the person was on
+  if (CLOUD && user) {
+    const back = takeReturn();
+    if (back) location.hash = back;
+  }
+
   window.addEventListener("hashchange", route);
   route();
 }
@@ -263,15 +373,26 @@ function setup() {
    ========================================================= */
 async function route() {
   const hash = (location.hash || "#browse").slice(1);
-  const current = ["browse", "sell", "mine", "cart"].includes(hash) ? hash : "browse";
-  activePage = current;
+  let current = ["browse", "sell", "mine", "cart", "login"].includes(hash) ? hash : "browse";
 
+  if (current === "login" && !CLOUD) { location.hash = "#browse"; return; }
+
+  // Selling and My Listings need a log in
+  if (CLOUD && !user && (current === "sell" || current === "mine")) {
+    setReturn("#" + current);
+    loginReason = "Please log in to " + (current === "sell" ? "sell an item." : "see your listings.");
+    location.hash = "#login";
+    return;
+  }
+
+  activePage = current;
   document.querySelectorAll(".page").forEach(p => p.hidden = p.id !== current);
   document.querySelectorAll("[data-nav]").forEach(a => a.classList.toggle("active", a.dataset.nav === current));
   closeModal();
   updateCartBadge();
   window.scrollTo(0, 0);
 
+  if (current === "login") { renderLogin(); return; }
   if (current === "sell") { prepareSellForm(); return; }
 
   if (!loaded) {
@@ -286,9 +407,7 @@ async function route() {
   if (current === "cart") renderCart();
   if (current === "mine") {
     requests = [];
-    if (mine.length) {
-      try { requests = await db.requests(mine); } catch (err) { console.error(err); }
-    }
+    try { requests = await db.requests(); } catch (err) { console.error(err); }
     if (activePage !== current) return;
     renderMine();
   }
@@ -310,7 +429,7 @@ function productCard(p, { owner = false } = {}) {
       <button class="btn btn-small" data-action="edit" data-id="${esc(p.id)}">Edit</button>
       <button class="btn btn-small btn-ghost" data-action="toggleSold" data-id="${esc(p.id)}">${p.status === "sold" ? "Mark available" : "Mark sold"}</button>
       <button class="btn btn-small btn-danger" data-action="delete" data-id="${esc(p.id)}">Delete</button>`;
-  } else if (p.status === "available") {
+  } else if (p.status === "available" && !isMine(p.id)) {
     actions = `
       <button class="btn btn-small" data-action="cart" data-id="${esc(p.id)}">${inCart ? "In cart ✓" : "Add to cart"}</button>
       <button class="btn btn-small btn-ghost" data-action="view" data-id="${esc(p.id)}">Details</button>`;
@@ -377,7 +496,7 @@ function openModal(id) {
       <li><strong>Contact:</strong> ${esc(p.contact)}</li>
       <li><strong>Status:</strong> ${esc(p.status)}</li>
     </ul>
-    ${p.status === "available"
+    ${p.status === "available" && !isMine(p.id)
       ? `<button class="btn" data-action="cart" data-id="${esc(p.id)}">${cart.includes(p.id) ? "In cart ✓" : "Add to cart"}</button>`
       : ""}`;
   $("modal").hidden = false;
@@ -389,7 +508,7 @@ function closeModal() { $("modal").hidden = true; }
    ========================================================= */
 function prepareSellForm() {
   if (!$("listingId").value) {
-    $("sellerName").value = profile.name;
+    $("sellerName").value = profile.name || userName(user);
     $("sellerGrade").value = profile.grade || CONFIG.grades[0];
     $("sellerContact").value = profile.contact;
   }
@@ -480,6 +599,7 @@ function renderPhotoPreview() {
 
 async function submitListing(e) {
   e.preventDefault();
+  if (!user) { location.hash = "#login"; return; }
   if (!formPhotos.length && !confirm("Post without a photo? Buyers can't see your item without one.")) return;
 
   const btn = $("saveBtn");
@@ -503,14 +623,10 @@ async function submitListing(e) {
 
     const editingId = $("listingId").value;
     if (editingId) {
-      const ok = await db.update(editingId, tokenOf(editingId), data);
-      if (!ok) throw new Error("You can only edit items posted from this browser.");
+      const ok = await db.update(editingId, data);
+      if (!ok) throw new Error("You can only edit items posted with your own account.");
     } else {
-      const id = uuid();
-      const token = randomHex(16);
-      await db.create({ id, ...data }, token);
-      mine.push({ id, token });
-      save(KEYS.mine, mine);
+      await db.create({ id: uuid(), ...data });
     }
 
     profile = { name: data.sellerName, grade: data.grade, contact: data.contact };
@@ -534,9 +650,7 @@ async function saveProfile(e) {
   profile = { name: $("profName").value.trim(), grade: $("profGrade").value, contact: $("profContact").value.trim() };
   save(KEYS.profile, profile);
   try {
-    for (const m of mine) {
-      await db.update(m.id, m.token, { sellerName: profile.name, grade: profile.grade, contact: profile.contact });
-    }
+    await db.updateMine({ sellerName: profile.name, grade: profile.grade, contact: profile.contact });
     await refreshListings();
     renderMine();
   } catch (err) {
@@ -545,7 +659,7 @@ async function saveProfile(e) {
 }
 
 function renderMine() {
-  $("profName").value = profile.name;
+  $("profName").value = profile.name || userName(user);
   $("profGrade").value = profile.grade || CONFIG.grades[0];
   $("profContact").value = profile.contact;
 
@@ -584,13 +698,16 @@ function toggleBuyerGrade() {
 
 function renderCart() {
   $("orderDone").hidden = true;
-  cart = cart.filter(id => listings.some(p => p.id === id && p.status === "available"));
+  cart = cart.filter(id => listings.some(p => p.id === id && p.status === "available" && !isMine(id)));
   save(KEYS.cart, cart);
   const items = cart.map(id => listings.find(p => p.id === id));
 
   $("cartItems").hidden = items.length === 0;
   $("emptyCart").hidden = items.length > 0;
-  $("checkoutForm").hidden = items.length === 0;
+  $("checkoutForm").hidden = items.length === 0 || !user;
+  $("checkoutLogin").hidden = items.length === 0 || Boolean(user);
+
+  if (user && !$("buyerName").value) $("buyerName").value = profile.name || userName(user);
 
   const total = items.reduce((s, p) => s + p.price, 0);
   $("cartItems").innerHTML = items.map(p => `
@@ -606,6 +723,7 @@ function renderCart() {
 async function placeOrder(e) {
   e.preventDefault();
   if (!cart.length) return;
+  if (!user) { setReturn("#cart"); location.hash = "#login"; return; }
   const btn = e.submitter || $("checkoutForm").querySelector("button[type=submit]");
   btn.disabled = true;
   try {
@@ -674,10 +792,9 @@ async function handleClicks(e) {
     case "delete":
       if (!confirm("Delete this listing?")) break;
       try {
-        await db.remove(id, tokenOf(id));
-        mine = mine.filter(m => m.id !== id);
+        const ok = await db.remove(id);
+        if (!ok) throw new Error("You can only delete your own items.");
         cart = cart.filter(x => x !== id);
-        save(KEYS.mine, mine);
         save(KEYS.cart, cart);
         await refreshListings();
         renderMine();
@@ -689,12 +806,21 @@ async function handleClicks(e) {
       const p = listings.find(x => x.id === id);
       if (!p) break;
       try {
-        await db.update(id, tokenOf(id), { status: p.status === "sold" ? "available" : "sold" });
+        await db.update(id, { status: p.status === "sold" ? "available" : "sold" });
         await refreshListings();
         renderMine();
       } catch (err) { alert("Could not update: " + (err.message || err)); }
       break;
     }
+
+    case "gologin":
+      setReturn(el.dataset.return || location.hash || "#browse");
+      location.hash = "#login";
+      break;
+
+    case "login": await startLogin(el.dataset.provider); break;
+
+    case "logout": await logout(); break;
   }
 }
 

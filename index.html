@@ -18,6 +18,7 @@
         <a href="#mine" data-nav="mine">My Listings</a>
         <a href="#cart" data-nav="cart">Cart <span class="badge" id="cartCount">0</span></a>
       </nav>
+      <div class="auth" id="authBox"></div>
     </div>
   </header>
 
@@ -114,7 +115,7 @@
     <!-- ===== MY LISTINGS ===== -->
     <section id="mine" class="page" hidden>
       <h2>My listings</h2>
-      <p class="muted">Items posted from this device. You can edit, mark as sold, or delete them.</p>
+      <p class="muted">Items you posted with this account. You can edit, mark as sold, or delete them.</p>
 
       <form id="profileForm" class="card form">
         <h3>My details</h3>
@@ -140,6 +141,12 @@
       <h2>Your cart</h2>
       <div id="cartItems" class="card"></div>
       <p id="emptyCart" class="empty" hidden>Your cart is empty. <a href="#browse">Browse items</a>.</p>
+
+      <div id="checkoutLogin" class="card" hidden>
+        <h3>Log in to send your request</h3>
+        <p class="muted">Sellers need to know who is asking. Log in with Google or Facebook, then your cart will still be here.</p>
+        <button type="button" class="btn" data-action="gologin" data-return="#cart">Log in</button>
+      </div>
 
       <form id="checkoutForm" class="card form" hidden>
         <h3>Buyer details</h3>
@@ -167,6 +174,16 @@
         <h3>Request sent!</h3>
         <p>The sellers have been notified. They will contact you to arrange pickup and payment.</p>
         <a href="#browse" class="btn">Keep browsing</a>
+      </div>
+    </section>
+
+    <!-- ===== LOG IN ===== -->
+    <section id="login" class="page" hidden>
+      <div class="card login-card">
+        <h2>Log in</h2>
+        <p class="muted" id="loginMsg"></p>
+        <div id="loginButtons"></div>
+        <p class="hint">We only use your name and email to sign you in. Anyone can browse the market without logging in.</p>
       </div>
     </section>
 
