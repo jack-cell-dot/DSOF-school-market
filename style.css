@@ -181,6 +181,14 @@ label input, label select, label textarea { margin-top: .25rem; font-weight: 400
 .btn-facebook { background: #1877f2; }
 .btn-facebook:hover { background: #1264cc; }
 
+/* ---------- Stock & quantity ---------- */
+.row-3 { grid-template-columns: 1fr 1fr 1fr; }
+.cart-controls { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; justify-content: flex-end; }
+.qty { display: inline-flex; align-items: center; gap: .4rem; }
+.qty-num { min-width: 1.5rem; text-align: center; font-weight: 700; }
+.qty .btn[disabled] { opacity: .4; cursor: not-allowed; }
+.line-price { font-weight: 700; min-width: 4rem; text-align: right; }
+
 /* ---------- Mobile ---------- */
 @media (max-width: 600px) {
   .row { grid-template-columns: 1fr; }

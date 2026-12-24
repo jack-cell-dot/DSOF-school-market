@@ -19,7 +19,7 @@ const PROVIDER_LABELS = { google: "Google (Gmail)", facebook: "Facebook" };
 const KEYS = {
   listings: "sm_local_listings",   // local mode only
   orders: "sm_local_orders",       // local mode only
-  cart: "sm_cart2",
+  cart: "sm_cart3",                // [{id, qty}]
   profile: "sm_profile",
   returnTo: "sm_return"            // page to come back to after logging in
 };
@@ -78,7 +78,7 @@ function blobToDataURL(blob) {
 let user = CLOUD ? null : { id: "local", user_metadata: {} };   // local mode: always "logged in"
 let listings = [];
 let requests = [];
-let cart = load(KEYS.cart, []);      // [id]
+let cart = load(KEYS.cart, []).filter(c => c && c.id);   // [{id, qty}]
 let profile = load(KEYS.profile, { name: "", grade: "", contact: "" });
 let formPhotos = [];                 // photos in the sell form: {url, blob?, isNew?}
 let loaded = false;
@@ -90,6 +90,9 @@ const isMine = (id) => {
   const p = listings.find(x => x.id === id);
   return Boolean(user && p && p.ownerId === user.id);
 };
+const isAvailable = (p) => (p.status === "available" || p.status === "reserved") && p.stock > 0;
+const cartEntry = (id) => cart.find(c => c.id === id);
+const isInCart = (id) => Boolean(cartEntry(id));
 function userName(u) {
   const m = (u && u.user_metadata) || {};
   return m.full_name || m.name || "";
@@ -113,7 +116,7 @@ function takeReturn() {
    ========================================================= */
 const COLS = {
   sellerName: "seller_name", grade: "grade", contact: "contact", item: "item", category: "category",
-  price: "price", condition: "condition", description: "description", images: "images", status: "status"
+  price: "price", condition: "condition", description: "description", images: "images", status: "status", stock: "stock"
 };
 function toRow(patch) {
   const o = {};
@@ -124,7 +127,7 @@ function fromRow(r) {
   return {
     id: r.id, ownerId: r.owner_id, sellerName: r.seller_name, grade: r.grade, contact: r.contact, item: r.item,
     category: r.category, price: Number(r.price), condition: r.condition, description: r.description,
-    images: r.images || [], status: r.status, createdAt: new Date(r.created_at).getTime()
+    images: r.images || [], status: r.status, stock: r.stock == null ? 1 : Number(r.stock), createdAt: new Date(r.created_at).getTime()
   };
 }
 
@@ -132,7 +135,7 @@ function fromRow(r) {
 const cloudDB = {
   async list() {
     const { data, error } = await sb.from("listings")
-      .select("id,owner_id,seller_name,grade,contact,item,category,price,condition,description,images,status,created_at")
+      .select("id,owner_id,seller_name,grade,contact,item,category,price,condition,description,images,status,stock,created_at")
       .order("created_at", { ascending: false });
     if (error) throw error;
     return data.map(fromRow);
@@ -158,7 +161,7 @@ const cloudDB = {
   async placeOrder(o) {
     const { data, error } = await sb.rpc("place_order", {
       p_buyer_name: o.buyerName, p_buyer_type: o.buyerType, p_buyer_grade: o.buyerGrade,
-      p_buyer_contact: o.buyerContact, p_note: o.note, p_item_ids: o.itemIds
+      p_buyer_contact: o.buyerContact, p_note: o.note, p_items: o.items
     });
     if (error) throw error;
     return data;
@@ -188,17 +191,17 @@ const localDB = {
         { id: uuid(), ownerId: "sample", sellerName: "Maria Santos", grade: "Grade 10", contact: "maria@example.com",
           item: "Handmade bracelets", category: "Handmade & Crafts", price: 50, condition: "Handmade",
           description: "Beaded bracelets in different colors. Made by Maria (Grade 10). Pickup at the school canteen.",
-          images: [], status: "available", createdAt: Date.now() - 2000 },
+          images: [], status: "available", stock: 5, createdAt: Date.now() - 2000 },
         { id: uuid(), ownerId: "sample", sellerName: "Grade 8 Class", grade: "Grade 8", contact: "Ask at Room 204",
           item: "Homemade banana bread", category: "Food & Snacks", price: 35, condition: "New",
           description: "Freshly baked banana bread slices sold by Grade 8 students for the class fundraiser.",
-          images: [], status: "available", createdAt: Date.now() - 1000 }
+          images: [], status: "available", stock: 10, createdAt: Date.now() - 1000 }
       ];
       save(KEYS.listings, rows);
     }
     return rows;
   },
-  async list() { return this._rows().slice().sort((a, b) => b.createdAt - a.createdAt); },
+  async list() { return this._rows().map(r => ({ ...r, stock: r.stock == null ? 1 : Number(r.stock) })).sort((a, b) => b.createdAt - a.createdAt); },
   async create(p) {
     const rows = this._rows();
     rows.push({ ...p, status: "available", createdAt: Date.now(), ownerId: user.id });
@@ -225,15 +228,21 @@ const localDB = {
   },
   async placeOrder(o) {
     const rows = this._rows();
-    const items = rows.filter(r => o.itemIds.includes(r.id) && r.status === "available" && r.ownerId !== user.id);
-    if (!items.length) return false;
+    const picked = [];
+    for (const want of o.items) {
+      const r = rows.find(x => x.id === want.id);
+      const have = r ? Number(r.stock ?? 1) : 0;
+      if (!r || r.status !== "available" || r.ownerId === user.id || want.qty > have) return false;
+      picked.push({ r, qty: want.qty });
+    }
+    if (!picked.length) return false;
     const orders = load(KEYS.orders, []);
     orders.push({
       id: uuid(), buyerName: o.buyerName, buyerType: o.buyerType, buyerGrade: o.buyerGrade,
       buyerContact: o.buyerContact, note: o.note, createdAt: Date.now(),
-      items: items.map(r => ({ id: r.id, item: r.item, price: r.price, sellerName: r.sellerName }))
+      items: picked.map(({ r, qty }) => ({ id: r.id, item: r.item, price: r.price, sellerName: r.sellerName, qty }))
     });
-    items.forEach(r => r.status = "reserved");
+    picked.forEach(({ r, qty }) => { r.stock = Number(r.stock ?? 1) - qty; });
     save(KEYS.orders, orders);
     save(KEYS.listings, rows);
     return true;
@@ -418,10 +427,14 @@ async function route() {
    ========================================================= */
 function productCard(p, { owner = false } = {}) {
   const imgs = imagesOf(p);
-  const inCart = cart.includes(p.id);
+  const added = isInCart(p.id);
   const img = imgs.length ? `<img src="${esc(imgs[0])}" alt="${esc(p.item)}" loading="lazy">` : emojiFor(p.category);
   const count = imgs.length > 1 ? `<span class="photo-count">${imgs.length} photos</span>` : "";
-  const statusTag = p.status !== "available" ? `<span class="tag ${esc(p.status)}">${esc(p.status.toUpperCase())}</span>` : "";
+  const left = Number(p.stock);
+  const statusTag = p.status === "sold" ? '<span class="tag sold">SOLD</span>'
+    : left <= 0 ? '<span class="tag sold">SOLD OUT</span>'
+    : left <= 3 ? `<span class="tag reserved">ONLY ${left} LEFT</span>`
+    : `<span class="tag">${left} in stock</span>`;
 
   let actions;
   if (owner) {
@@ -429,9 +442,9 @@ function productCard(p, { owner = false } = {}) {
       <button class="btn btn-small" data-action="edit" data-id="${esc(p.id)}">Edit</button>
       <button class="btn btn-small btn-ghost" data-action="toggleSold" data-id="${esc(p.id)}">${p.status === "sold" ? "Mark available" : "Mark sold"}</button>
       <button class="btn btn-small btn-danger" data-action="delete" data-id="${esc(p.id)}">Delete</button>`;
-  } else if (p.status === "available" && !isMine(p.id)) {
+  } else if (isAvailable(p) && !isMine(p.id)) {
     actions = `
-      <button class="btn btn-small" data-action="cart" data-id="${esc(p.id)}">${inCart ? "In cart ✓" : "Add to cart"}</button>
+      <button class="btn btn-small" data-action="cart" data-id="${esc(p.id)}">${added ? "In cart ✓" : "Add to cart"}</button>
       <button class="btn btn-small btn-ghost" data-action="view" data-id="${esc(p.id)}">Details</button>`;
   } else {
     actions = `<button class="btn btn-small btn-ghost" data-action="view" data-id="${esc(p.id)}">Details</button>`;
@@ -494,10 +507,10 @@ function openModal(id) {
       <li><strong>Grade / Section:</strong> ${esc(p.grade)}</li>
       <li><strong>Condition:</strong> ${esc(p.condition)}</li>
       <li><strong>Contact:</strong> ${esc(p.contact)}</li>
-      <li><strong>Status:</strong> ${esc(p.status)}</li>
+      <li><strong>In stock:</strong> ${p.stock > 0 && p.status !== "sold" ? esc(p.stock) : "Sold out"}</li>
     </ul>
-    ${p.status === "available" && !isMine(p.id)
-      ? `<button class="btn" data-action="cart" data-id="${esc(p.id)}">${cart.includes(p.id) ? "In cart ✓" : "Add to cart"}</button>`
+    ${isAvailable(p) && !isMine(p.id)
+      ? `<button class="btn" data-action="cart" data-id="${esc(p.id)}">${isInCart(p.id) ? "In cart ✓" : "Add to cart"}</button>`
       : ""}`;
   $("modal").hidden = false;
 }
@@ -539,6 +552,7 @@ function startEdit(id) {
   $("itemPrice").value = p.price;
   $("itemCondition").value = p.condition;
   $("itemDescription").value = p.description;
+  $("itemStock").value = p.stock;
   formPhotos = imagesOf(p).map(url => ({ url }));
   renderPhotoPreview();
   $("sellTitle").textContent = "Edit your item";
@@ -618,6 +632,7 @@ async function submitListing(e) {
       price: Number($("itemPrice").value),
       condition: $("itemCondition").value,
       description: $("itemDescription").value.trim(),
+      stock: Math.max(0, Math.floor(Number($("itemStock").value) || 0)),
       images
     };
 
@@ -675,7 +690,7 @@ function renderMine() {
     <div class="card request">
       <strong>${esc(o.buyerName)}</strong> (${esc(o.buyerType)}${o.buyerGrade ? ", " + esc(o.buyerGrade) : ""})<br>
       <span class="muted">Contact: ${esc(o.buyerContact)} · ${new Date(o.createdAt).toLocaleString()}</span>
-      <ul>${o.mineItems.map(i => `<li>${esc(i.item)} — ${money(i.price)}</li>`).join("")}</ul>
+      <ul>${o.mineItems.map(i => `<li>${esc(i.item)} × ${Number(i.qty) || 1} — ${money(i.price * (Number(i.qty) || 1))}</li>`).join("")}</ul>
       ${o.note ? `<p><em>Note: ${esc(o.note)}</em></p>` : ""}
     </div>`).join("");
   $("emptyRequests").hidden = rows.length > 0;
@@ -684,10 +699,19 @@ function renderMine() {
 /* =========================================================
    CART & CHECKOUT
    ========================================================= */
-function updateCartBadge() { $("cartCount").textContent = cart.length; }
+function updateCartBadge() { $("cartCount").textContent = cart.reduce((s, c) => s + c.qty, 0); }
 
 function toggleCart(id) {
-  cart = cart.includes(id) ? cart.filter(x => x !== id) : [...cart, id];
+  cart = isInCart(id) ? cart.filter(c => c.id !== id) : [...cart, { id, qty: 1 }];
+  save(KEYS.cart, cart);
+  updateCartBadge();
+}
+
+function changeQty(id, delta) {
+  const e = cartEntry(id);
+  const p = listings.find(x => x.id === id);
+  if (!e || !p) return;
+  e.qty = Math.max(1, Math.min(e.qty + delta, p.stock));
   save(KEYS.cart, cart);
   updateCartBadge();
 }
@@ -698,9 +722,12 @@ function toggleBuyerGrade() {
 
 function renderCart() {
   $("orderDone").hidden = true;
-  cart = cart.filter(id => listings.some(p => p.id === id && p.status === "available" && !isMine(id)));
+  cart = cart
+    .map(c => ({ c, p: listings.find(x => x.id === c.id) }))
+    .filter(({ p }) => p && isAvailable(p) && !isMine(p.id))
+    .map(({ c, p }) => ({ id: c.id, qty: Math.max(1, Math.min(Number(c.qty) || 1, p.stock)) }));
   save(KEYS.cart, cart);
-  const items = cart.map(id => listings.find(p => p.id === id));
+  const items = cart.map(c => ({ p: listings.find(x => x.id === c.id), qty: c.qty }));
 
   $("cartItems").hidden = items.length === 0;
   $("emptyCart").hidden = items.length > 0;
@@ -709,11 +736,19 @@ function renderCart() {
 
   if (user && !$("buyerName").value) $("buyerName").value = profile.name || userName(user);
 
-  const total = items.reduce((s, p) => s + p.price, 0);
-  $("cartItems").innerHTML = items.map(p => `
+  const total = items.reduce((s, { p, qty }) => s + p.price * qty, 0);
+  $("cartItems").innerHTML = items.map(({ p, qty }) => `
     <div class="cart-row">
-      <div><strong>${esc(p.item)}</strong><br><span class="muted">${esc(p.sellerName)} · ${esc(p.grade)}</span></div>
-      <div>${money(p.price)} <button class="btn btn-small btn-ghost" data-action="cart" data-id="${esc(p.id)}">Remove</button></div>
+      <div><strong>${esc(p.item)}</strong><br><span class="muted">${esc(p.sellerName)} · ${esc(p.grade)} · ${p.stock} in stock</span></div>
+      <div class="cart-controls">
+        <span class="qty">
+          <button type="button" class="btn btn-small btn-ghost" data-action="qty" data-id="${esc(p.id)}" data-delta="-1" ${qty <= 1 ? "disabled" : ""} aria-label="Fewer">−</button>
+          <span class="qty-num">${qty}</span>
+          <button type="button" class="btn btn-small btn-ghost" data-action="qty" data-id="${esc(p.id)}" data-delta="1" ${qty >= p.stock ? "disabled" : ""} aria-label="More">+</button>
+        </span>
+        <span class="line-price">${money(p.price * qty)}</span>
+        <button class="btn btn-small btn-ghost" data-action="cart" data-id="${esc(p.id)}">Remove</button>
+      </div>
     </div>`).join("") + `<div class="cart-total">Total: ${money(total)}</div>`;
 
   toggleBuyerGrade();
@@ -734,10 +769,10 @@ async function placeOrder(e) {
       buyerGrade: isStudent ? $("buyerGrade").value : "",
       buyerContact: $("buyerContact").value.trim(),
       note: $("buyerNote").value.trim(),
-      itemIds: cart
+      items: cart.map(c => ({ id: c.id, qty: c.qty }))
     });
     if (!ok) {
-      alert("Sorry, those items were just taken. Your cart has been refreshed.");
+      alert("Sorry, there isn't enough stock left for some items. Your cart has been updated, so please check it and try again.");
       await refreshListings();
       renderCart();
       return;
@@ -782,6 +817,11 @@ async function handleClicks(e) {
       else if (activePage === "browse") renderBrowse();
       break;
 
+    case "qty":
+      changeQty(id, Number(el.dataset.delta));
+      renderCart();
+      break;
+
     case "removePhoto":
       formPhotos.splice(Number(el.dataset.index), 1);
       renderPhotoPreview();
@@ -794,7 +834,7 @@ async function handleClicks(e) {
       try {
         const ok = await db.remove(id);
         if (!ok) throw new Error("You can only delete your own items.");
-        cart = cart.filter(x => x !== id);
+        cart = cart.filter(c => c.id !== id);
         save(KEYS.cart, cart);
         await refreshListings();
         renderMine();

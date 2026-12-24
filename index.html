@@ -82,9 +82,12 @@
             <select id="itemCategory" required></select>
           </label>
         </div>
-        <div class="row">
+        <div class="row row-3">
           <label>Price (<span class="currency"></span>)
             <input type="number" id="itemPrice" min="0" step="1" required>
+          </label>
+          <label>In stock (how many)
+            <input type="number" id="itemStock" min="0" step="1" value="1" required>
           </label>
           <label>Condition
             <select id="itemCondition">
@@ -166,13 +169,13 @@
           <textarea id="buyerNote" rows="2" placeholder="Preferred meeting spot or time"></textarea>
         </label>
         <div class="actions">
-          <button type="submit" class="btn">Send request to sellers</button>
+          <button type="submit" class="btn">Reserve items</button>
         </div>
       </form>
 
       <div id="orderDone" class="card success" hidden>
-        <h3>Request sent!</h3>
-        <p>The sellers have been notified. They will contact you to arrange pickup and payment.</p>
+        <h3>Items reserved!</h3>
+        <p>Your items are reserved and the sellers can see your request. They will contact you to arrange pickup and payment.</p>
         <a href="#browse" class="btn">Keep browsing</a>
       </div>
     </section>
